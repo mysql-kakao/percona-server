@@ -502,6 +502,19 @@ struct PRINT_EVENT_INFO {
     The version of the last server that sent the transaction
   */
   uint32_t immediate_server_version;
+
+  /**
+    True if --flashback is passed.
+    Row events are rewritten so that applying them undoes the original
+    change, and transaction boundaries are printed reversed.
+  */
+  bool flashback{false};
+
+  /**
+    Set when --flashback cannot go on. mysqlbinlog stops as soon as it
+    sees this, also inside a Transaction_payload_event.
+  */
+  bool flashback_failed{false};
 };
 #endif
 
@@ -2827,6 +2840,20 @@ class Rows_log_event : public virtual mysql::binlog::event::Rows_event,
                                MY_BITMAP *cols_bitmap, const uchar *ptr,
                                const uchar *prefix,
                                enum_row_image_type row_image_type);
+
+  /**
+    Rewrite the raw event in temp_buf so that applying it undoes the
+    original change: WRITE and DELETE swap types, UPDATE swaps its before
+    and after images, and the rows are put in reverse order. The checksum
+    is recomputed. mysqlbinlog calls it right before print(), which then
+    prints the rewritten event.
+
+    @param print_event_info  Supplies the table map of this event.
+
+    @retval false Success.
+    @retval true  The event cannot be reversed; the reason was printed.
+  */
+  bool change_to_flashback_event(PRINT_EVENT_INFO *print_event_info);
 #endif
 
 #ifdef MYSQL_SERVER

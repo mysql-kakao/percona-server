@@ -2399,6 +2399,162 @@ end:
   delete td;
 }
 
+/**
+  Compute the size of one packed row image.
+
+  @param[in]  td        Table definition
+  @param[in]  cols      Columns present in the image
+  @param[in]  value     Start of the image
+  @param[in]  rows_end  One-after the end of the row data
+  @param[out] bad_col   Column that could not be sized, on failure
+
+  @retval 0      A column could not be sized or runs past rows_end.
+  @retval other  Number of bytes in the image.
+*/
+static size_t flashback_row_image_length(const table_def *td,
+                                         const MY_BITMAP *cols,
+                                         const uchar *value,
+                                         const uchar *rows_end,
+                                         size_t *bad_col) {
+  const uchar *const start = value;
+  const size_t null_bytes = (bitmap_bits_set(cols) + 7) / 8;
+  *bad_col = 0;
+  if (null_bytes > static_cast<size_t>(rows_end - value)) return 0;
+
+  Bit_reader null_bits(value);
+  value += null_bytes;
+
+  for (size_t i = 0; i < td->size(); i++) {
+    if (bitmap_is_set(cols, static_cast<uint>(i)) == 0) continue;
+    if (null_bits.get()) continue;
+    /* Checks the length bytes too, before reading them */
+    uint32 fsize = 0;
+    if (td->calc_field_size_checked(static_cast<uint>(i), value,
+                                    static_cast<size_t>(rows_end - value),
+                                    &fsize) != CALC_FIELD_SIZE_OK) {
+      *bad_col = i;
+      return 0;
+    }
+    value += fsize;
+  }
+  return value - start;
+}
+
+bool Rows_log_event::change_to_flashback_event(
+    PRINT_EVENT_INFO *print_event_info) {
+  uchar *const buf = pointer_cast<uchar *>(temp_buf);
+  const Log_event_type type =
+      static_cast<Log_event_type>(buf[EVENT_TYPE_OFFSET]);
+  Log_event_type reversed_type;
+  switch (type) {
+    case mysql::binlog::event::WRITE_ROWS_EVENT:
+      reversed_type = mysql::binlog::event::DELETE_ROWS_EVENT;
+      break;
+    case mysql::binlog::event::DELETE_ROWS_EVENT:
+      reversed_type = mysql::binlog::event::WRITE_ROWS_EVENT;
+      break;
+    case mysql::binlog::event::UPDATE_ROWS_EVENT:
+      reversed_type = mysql::binlog::event::UPDATE_ROWS_EVENT;
+      break;
+    default:
+      fprintf(stderr, "ERROR: --flashback cannot reverse a %s event.\n",
+              get_type_str(type));
+      return true;
+  }
+
+  Table_map_log_event *map =
+      print_event_info->m_table_map.get_table(m_table_id);
+  if (map == nullptr) {
+    fprintf(stderr,
+            "ERROR: --flashback found no table map for table id %llu.\n",
+            m_table_id.id());
+    return true;
+  }
+  const std::unique_ptr<table_def> td(map->create_table_def());
+  if (!td) {
+    fprintf(stderr, "ERROR: Out of memory. Could not reverse the event.\n");
+    return true;
+  }
+
+  /*
+    The old values of every column are needed to undo the change, so a
+    partial image (binlog_row_image=MINIMAL or NOBLOB) cannot be reversed.
+  */
+  const bool is_update = (type == mysql::binlog::event::UPDATE_ROWS_EVENT);
+  if (td->size() != m_width || !bitmap_is_set_all(&m_cols) ||
+      (is_update && !bitmap_is_set_all(&m_cols_ai))) {
+    fprintf(stderr,
+            "ERROR: --flashback needs full row images, but the %s event for "
+            "`%s`.`%s` does not carry every column. The source must use "
+            "binlog_row_image=FULL.\n",
+            get_type_str(type), map->get_db_name(), map->get_table_name());
+    return true;
+  }
+
+  /* The row data is the tail of the event, just before the checksum. */
+  const bool has_crc = (common_footer->checksum_alg ==
+                        mysql::binlog::event::BINLOG_CHECKSUM_ALG_CRC32);
+  const size_t event_len = uint4korr(buf + EVENT_LEN_OFFSET);
+  const size_t data_len = event_len - (has_crc ? BINLOG_CHECKSUM_LEN : 0);
+  const size_t rows_len = m_rows_end - m_rows_buf;
+  if (rows_len > data_len) {
+    fprintf(stderr,
+            "ERROR: --flashback found a corrupted %s event for `%s`.`%s`.\n",
+            get_type_str(type), map->get_db_name(), map->get_table_name());
+    return true;
+  }
+
+  /*
+    Split the rows and copy them into a scratch buffer from its end
+    backwards, which reverses their order. For UPDATE the after image is
+    copied first so that it becomes the new before image.
+  */
+  std::vector<uchar> reversed(rows_len);
+  uchar *out = reversed.data() + rows_len;
+  for (const uchar *value = m_rows_buf; value < m_rows_end;) {
+    size_t bad_col = 0;
+    const size_t len_bi = flashback_row_image_length(td.get(), &m_cols, value,
+                                                     m_rows_end, &bad_col);
+    size_t len_ai = 0;
+    if (len_bi != 0 && is_update)
+      len_ai = flashback_row_image_length(td.get(), &m_cols_ai, value + len_bi,
+                                          m_rows_end, &bad_col);
+    if (len_bi == 0 || (is_update && len_ai == 0)) {
+      fprintf(stderr,
+              "ERROR: --flashback could not determine the length of column "
+              "%zu (type %u) in `%s`.`%s`.\n",
+              bad_col + 1, static_cast<uint>(td->type(bad_col)),
+              map->get_db_name(), map->get_table_name());
+      return true;
+    }
+
+    out -= len_bi + len_ai;
+    if (is_update) {
+      memcpy(out, value + len_bi, len_ai);
+      memcpy(out + len_ai, value, len_bi);
+    } else {
+      memcpy(out, value, len_bi);
+    }
+    value += len_bi + len_ai;
+  }
+  assert(out == reversed.data());
+
+  /* An event without rows has nothing to copy, and no scratch buffer */
+  if (rows_len > 0)
+    memcpy(buf + data_len - rows_len, reversed.data(), rows_len);
+  buf[EVENT_TYPE_OFFSET] = static_cast<uchar>(reversed_type);
+  /*
+    Applying a row event sets the session time to the time of the event,
+    and the events the undo writes to the binary log would carry it. A
+    time of 0 makes the server use the current time instead.
+  */
+  int4store(buf, 0);
+  if (has_crc)
+    int4store(buf + data_len,
+              mysql::binlog::event::checksum_crc32(0, buf, data_len));
+  return false;
+}
+
 void Log_event::print_base64(IO_CACHE *file, PRINT_EVENT_INFO *print_event_info,
                              bool more) const {
   const uchar *ptr = (const uchar *)temp_buf;
@@ -2427,9 +2583,12 @@ void Log_event::print_base64(IO_CACHE *file, PRINT_EVENT_INFO *print_event_info,
     if (!more) my_b_printf(file, "'%s\n", print_event_info->delimiter);
   }
 
-  if (print_event_info->verbose) {
+  const Log_event_type et = (Log_event_type)ptr[EVENT_TYPE_OFFSET];
+  /* --flashback needs the table map to split rows, verbose or not. */
+  if (print_event_info->verbose ||
+      (print_event_info->flashback &&
+       et == mysql::binlog::event::TABLE_MAP_EVENT)) {
     Rows_log_event *ev = nullptr;
-    const Log_event_type et = (Log_event_type)ptr[EVENT_TYPE_OFFSET];
 
     const enum_binlog_checksum_alg ev_checksum_alg =
         common_footer->checksum_alg;
@@ -4277,16 +4436,23 @@ void Query_log_event::print_query_header(
       my_b_printf(file, "use %s%s\n", quoted_id, print_event_info->delimiter);
   }
 
-  end = longlong10_to_str(common_header->when.tv_sec,
-                          my_stpcpy(buff, "SET TIMESTAMP="), 10);
-  if (common_header->when.tv_usec)
-    end += sprintf(end, ".%06d", (int)common_header->when.tv_usec);
-  end = my_stpcpy(end, print_event_info->delimiter);
-  *end++ = '\n';
-  assert(end < buff + sizeof(buff));
-  [[maybe_unused]] int write_res =
-      my_b_write(file, (uchar *)buff, (uint)(end - buff));
-  assert(write_res == 0);
+  /*
+    --flashback prints the boundaries of other transactions here, so the
+    time of this one would be wrong for them. The undo runs at the time it
+    is applied instead.
+  */
+  if (!print_event_info->flashback) {
+    end = longlong10_to_str(common_header->when.tv_sec,
+                            my_stpcpy(buff, "SET TIMESTAMP="), 10);
+    if (common_header->when.tv_usec)
+      end += sprintf(end, ".%06d", (int)common_header->when.tv_usec);
+    end = my_stpcpy(end, print_event_info->delimiter);
+    *end++ = '\n';
+    assert(end < buff + sizeof(buff));
+    [[maybe_unused]] int write_res =
+        my_b_write(file, (uchar *)buff, (uint)(end - buff));
+    assert(write_res == 0);
+  }
   if (!print_event_info->require_row_format &&
       (!print_event_info->thread_id_printed ||
        ((common_header->flags & LOG_EVENT_THREAD_SPECIFIC_F) &&
@@ -4452,6 +4618,17 @@ void Query_log_event::print(FILE *, PRINT_EVENT_INFO *print_event_info) const {
   DBUG_EXECUTE_IF("simulate_file_write_error",
                   { head->write_pos = head->write_end - 500; });
   print_query_header(head, print_event_info);
+  if (print_event_info->flashback) {
+    /*
+      mysqlbinlog lets only BEGIN and COMMIT through. The output is
+      printed last-first, so BEGIN now closes the transaction and COMMIT
+      opens it.
+    */
+    const bool is_begin = (q_len == 5 && !strncmp(query, "BEGIN", 5));
+    my_b_printf(head, "%s\n%s\n", is_begin ? "COMMIT" : "BEGIN",
+                print_event_info->delimiter);
+    return;
+  }
   [[maybe_unused]] int write_res =
       my_b_write(head, pointer_cast<const uchar *>(query), q_len);
   assert(write_res == 0);
@@ -6558,7 +6735,9 @@ void Xid_log_event::print(FILE *, PRINT_EVENT_INFO *print_event_info) const {
     print_header(head, print_event_info, false);
     my_b_printf(head, "\tXid = %s\n", buf);
   }
-  my_b_printf(head, "COMMIT%s\n", print_event_info->delimiter);
+  /* --flashback prints last-first, so the commit now opens the transaction */
+  my_b_printf(head, "%s%s\n", print_event_info->flashback ? "BEGIN" : "COMMIT",
+              print_event_info->delimiter);
 }
 #endif /* !MYSQL_SERVER */
 
@@ -11196,8 +11375,14 @@ void Rows_log_event::print_helper(FILE *,
   if (!print_event_info->short_form) {
     bool const last_stmt_event = get_flags(STMT_END_F);
     print_header(head, print_event_info, !last_stmt_event);
-    my_b_printf(head, "\t%s: table id %llu%s\n", get_type_str(),
-                m_table_id.id(), get_enum_flag_string().c_str());
+    /* Name the type the event was rewritten to, not the one it was read as */
+    const char *const type_str =
+        print_event_info->flashback
+            ? get_type_str(static_cast<Log_event_type>(
+                  static_cast<uchar>(temp_buf[EVENT_TYPE_OFFSET])))
+            : get_type_str();
+    my_b_printf(head, "\t%s: table id %llu%s\n", type_str, m_table_id.id(),
+                get_enum_flag_string().c_str());
 
     print_base64(body, print_event_info, !last_stmt_event);
   }

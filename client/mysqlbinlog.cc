@@ -44,7 +44,10 @@
 #include <algorithm>
 #include <map>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "client/include/caching_sha2_passwordopt-vars.h"
 #include "client/include/client_priv.h"
@@ -775,7 +778,10 @@ static const char *default_dbug_option = "d:t:o,/tmp/mysqlbinlog.trace";
 static const char *load_default_groups[] = {"mysqlbinlog", "client", nullptr};
 
 static bool one_database = false, disable_log_bin = false;
+static bool one_table = false;
 static bool opt_hexdump = false;
+static bool opt_flashback = false;
+static bool opt_flashback_skip_ddl = false;
 const char *base64_output_mode_names[] = {"NEVER", "AUTO", "UNSPEC",
                                           "DECODE-ROWS", NullS};
 TYPELIB base64_output_mode_typelib = {
@@ -795,6 +801,7 @@ static enum enum_remote_proto {
 } opt_remote_proto = BINLOG_LOCAL;
 static char *opt_remote_proto_str = nullptr;
 static char *database = nullptr;
+static char *opt_table_name = nullptr;
 static char *output_file = nullptr;
 static char *rewrite = nullptr;
 bool force_opt = false, short_form = false, idempotent_mode = false;
@@ -1165,6 +1172,416 @@ static bool shall_skip_database(const char *log_dbname) {
 }
 
 /**
+  Indicates whether the given table should be filtered out,
+  according to the --table=X option.
+
+  @param log_tblname Name of table.
+
+  @return nonzero if the table with the given name should be
+  filtered out, 0 otherwise.
+*/
+static bool shall_skip_table(const char *log_tblname) {
+  return one_table && (log_tblname != nullptr) &&
+         strcmp(log_tblname, opt_table_name);
+}
+
+/*
+  --flashback state.
+
+  Everything printed while the logs are read goes to flashback_file. Each
+  call of process_event() cuts what it printed into a chunk, and once all
+  logs are read the chunks are copied to the real output last-first. A
+  Format_description_event starts a new segment and stays in front of the
+  chunks it describes, since its BINLOG statement must precede them.
+
+  The row events of a statement are held and printed last-first as one
+  BINLOG statement. A large statement is split into groups of about
+  flashback_group_size bytes instead: each group is printed as a statement
+  of its own, with the table maps printed again and STMT_END_F on its last
+  event. This bounds the memory used, and keeps each BINLOG statement below
+  max_allowed_packet. Since the chunks are reversed as well, the groups are
+  applied last-first, and the row events are undone in the exact reverse
+  order whatever the size of the groups.
+*/
+struct Flashback_segment {
+  my_off_t fd_start, fd_end;
+  std::vector<std::pair<my_off_t, my_off_t>> chunks;
+};
+static FILE *flashback_file = nullptr;
+static my_off_t flashback_mark = 0;
+static std::vector<Flashback_segment> flashback_segments;
+/* Row events of the current group, printed last-first at its end */
+static std::vector<Rows_log_event *> flashback_held_rows;
+/* Size of the events in flashback_held_rows */
+static size_t flashback_held_bytes = 0;
+/*
+  Leaves room for base64, which grows the events by a third, within the 16M
+  max_allowed_packet of the mysql client.
+*/
+static constexpr size_t flashback_group_size = 8 * 1024 * 1024;
+/* Raw table map events of the current statement, printed for each group */
+static std::vector<std::string> flashback_stmt_maps;
+/* False after a group was printed, until the table maps are printed again */
+static bool flashback_maps_printed = true;
+/* A statement has started and not ended yet */
+static bool flashback_in_statement = false;
+/* Index of the first chunk of that statement in the last segment */
+static size_t flashback_stmt_first_chunk = 0;
+static ulong flashback_skipped_statements = 0;
+
+static void flashback_cut_chunk(Log_event_type ev_type) {
+  const my_off_t pos = my_ftell(result_file);
+  if (pos == flashback_mark) return;
+  if (ev_type == mysql::binlog::event::FORMAT_DESCRIPTION_EVENT ||
+      flashback_segments.empty())
+    flashback_segments.push_back(Flashback_segment{flashback_mark, pos, {}});
+  else
+    flashback_segments.back().chunks.emplace_back(flashback_mark, pos);
+  flashback_mark = pos;
+}
+
+/**
+  Tell why --flashback cannot reverse the transaction this statement
+  belongs to.
+
+  @return The reason, or nullptr if the statement does not stop --flashback.
+*/
+static const char *flashback_refusal(const Query_log_event *qle) {
+  if (qle->q_len >= 3 && !native_strncasecmp(qle->query, "XA ", 3))
+    return "--flashback does not support XA transactions.";
+  /*
+    The server logs ROLLBACK TO only when the rows it rolls back stay
+    in the log, so reversing them would undo changes never committed.
+  */
+  if (qle->q_len >= 11 && !native_strncasecmp(qle->query, "ROLLBACK TO", 11))
+    return "--flashback does not support ROLLBACK TO SAVEPOINT.";
+  /*
+    A transaction that ends in ROLLBACK is logged only because it changed
+    a non-transactional table. Its transactional rows stay in the log
+    although they were rolled back, so reversing them would undo changes
+    never committed.
+  */
+  if (qle->q_len == 8 && !native_strncasecmp(qle->query, "ROLLBACK", 8))
+    return "--flashback does not support a transaction that ends in "
+           "ROLLBACK, which the server logs when the transaction changed a "
+           "non-transactional table.";
+  return nullptr;
+}
+
+/**
+  Tell whether --flashback prints this statement reversed. Only the
+  transaction boundaries are; anything else is not a row event and cannot
+  be undone. A transaction that ends in ROLLBACK is refused before this.
+*/
+static bool flashback_reverses_query(const Query_log_event *qle) {
+  const std::string_view query(qle->query, qle->q_len);
+  return query == "BEGIN" || query == "COMMIT";
+}
+
+/**
+  Cut the next word off a statement, skipping whitespace and comments.
+  The content of a versioned comment is read as part of the statement, as
+  the server does.
+
+  @return The word, or an empty one at the end or at anything else.
+*/
+static std::string_view flashback_next_word(std::string_view &query) {
+  for (;;) {
+    while (!query.empty() && my_isspace(mysqld_charset, query.front()))
+      query.remove_prefix(1);
+    if (query.substr(0, 3) == "/*!") {
+      query.remove_prefix(3);
+      while (!query.empty() && my_isdigit(mysqld_charset, query.front()))
+        query.remove_prefix(1);
+    } else if (query.substr(0, 2) == "*/") {
+      query.remove_prefix(2);  // the end of a versioned comment
+    } else if (query.substr(0, 2) == "/*") {
+      const size_t end = query.find("*/", 2);
+      query.remove_prefix(end == query.npos ? query.size() : end + 2);
+    } else if (query.substr(0, 1) == "#" ||
+               (query.substr(0, 2) == "--" &&
+                (query.size() == 2 || my_isspace(mysqld_charset, query[2])))) {
+      const size_t end = query.find('\n');
+      query.remove_prefix(end == query.npos ? query.size() : end + 1);
+    } else {
+      break;
+    }
+  }
+  size_t len = 0;
+  while (len < query.size() &&
+         (my_isalnum(mysqld_charset, query[len]) || query[len] == '_'))
+    len++;
+  const std::string_view word = query.substr(0, len);
+  query.remove_prefix(len);
+  return word;
+}
+
+static bool flashback_word_is(std::string_view word, std::string_view keyword) {
+  return word.size() == keyword.size() &&
+         !native_strncasecmp(word.data(), keyword.data(), word.size());
+}
+
+/** What a statement that is not a row event does to the data */
+enum class Flashback_change {
+  NONE,
+  /** Changes rows, logged as a statement rather than as row events */
+  ROWS,
+  /** Changes the columns of a table, or empties or drops it */
+  TABLE
+};
+
+/**
+  Tell whether a statement that is not a row event changes rows or the
+  columns of a table. Skipping it would leave part of the change in place,
+  or apply the undo to a table it no longer fits. Other statements, such
+  as CREATE, account management or ANALYZE TABLE, are only reported.
+
+  The statement is classified by its first words only.
+
+  A SELECT is in the binary log only when the statement-based format logs
+  a call of a stored function that changes data, as SELECT db.f(args).
+*/
+static Flashback_change flashback_change_of(const Query_log_event *qle) {
+  std::string_view query(qle->query, qle->q_len);
+  const std::string_view first = flashback_next_word(query);
+  for (const char *dml :
+       {"INSERT", "REPLACE", "UPDATE", "DELETE", "LOAD", "WITH", "SELECT"})
+    if (flashback_word_is(first, dml)) return Flashback_change::ROWS;
+  if (flashback_word_is(first, "TRUNCATE")) return Flashback_change::TABLE;
+  if (flashback_word_is(first, "ALTER") || flashback_word_is(first, "RENAME"))
+    return flashback_word_is(flashback_next_word(query), "TABLE")
+               ? Flashback_change::TABLE
+               : Flashback_change::NONE;
+  if (flashback_word_is(first, "DROP")) {
+    /*
+      DROP TEMPORARY TABLE is left out: the server logs it when a session
+      ends, and a temporary table is gone with its session anyway.
+    */
+    const std::string_view second = flashback_next_word(query);
+    return flashback_word_is(second, "TABLE") ||
+                   flashback_word_is(second, "DATABASE") ||
+                   flashback_word_is(second, "SCHEMA")
+               ? Flashback_change::TABLE
+               : Flashback_change::NONE;
+  }
+  return Flashback_change::NONE;
+}
+
+static std::string flashback_query_summary(const Query_log_event *qle) {
+  const size_t max_len = 60;
+  std::string summary(qle->query, std::min(qle->q_len, max_len));
+  for (char &c : summary)
+    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+  if (qle->q_len > max_len) summary += "...";
+  return summary;
+}
+
+/**
+  Write the STMT_END_F flag both to the event and to its raw buffer, which
+  is what ends up in the BINLOG statement.
+*/
+static void flashback_set_stmt_end(Rows_log_event *ev, bool stmt_end) {
+  if (stmt_end)
+    ev->set_flags(Rows_log_event::STMT_END_F);
+  else
+    ev->clear_flags(Rows_log_event::STMT_END_F);
+
+  uchar *const buf = pointer_cast<uchar *>(ev->temp_buf);
+  const uint8 post_header_len =
+      glob_description_event.post_header_len[buf[EVENT_TYPE_OFFSET] - 1];
+  /* The flags follow the table id, which is 4 bytes long in old servers */
+  const size_t flags_offset =
+      glob_description_event.common_header_len + (post_header_len == 6 ? 4 : 6);
+  int2store(buf + flags_offset,
+            ev->get_flags(static_cast<Rows_log_event::flag_set>(~0U)));
+}
+
+static bool flashback_hold_rows_event(Rows_log_event *ev,
+                                      Log_event_type ev_type) {
+  if (ev_type == mysql::binlog::event::PARTIAL_UPDATE_ROWS_EVENT) {
+    error(
+        "--flashback cannot reverse a PARTIAL_UPDATE_ROWS_EVENT, which "
+        "records only the changed part of a JSON value. The source must use "
+        "an empty binlog_row_value_options.");
+    return true;
+  }
+  const uint32 len = uint4korr(ev->temp_buf + EVENT_LEN_OFFSET);
+  /*
+    Events unpacked from a Transaction_payload_event borrow a buffer that
+    is reused for the next event, so keep a copy.
+  */
+  if (!ev->m_free_temp_buf_in_destructor) {
+    auto *copy =
+        static_cast<char *>(my_malloc(PSI_NOT_INSTRUMENTED, len, MYF(MY_WME)));
+    if (copy == nullptr) {
+      error("Out of memory.");
+      return true;
+    }
+    memcpy(copy, ev->temp_buf, len);
+    ev->register_temp_buf(copy, true);
+  }
+  flashback_held_rows.push_back(ev);
+  flashback_held_bytes += len;
+  return false;
+}
+
+static void flashback_discard_held_rows() {
+  for (Rows_log_event *ev : flashback_held_rows) delete ev;
+  flashback_held_rows.clear();
+  flashback_held_bytes = 0;
+}
+
+/**
+  Keep a copy of a table map event of the current statement, to print it
+  again in front of each group, and note where the statement starts.
+*/
+static void flashback_keep_table_map(const Log_event *ev) {
+  if (!flashback_in_statement) {
+    flashback_in_statement = true;
+    flashback_stmt_first_chunk = flashback_segments.empty()
+                                     ? 0
+                                     : flashback_segments.back().chunks.size();
+  }
+  const uint32 len = uint4korr(ev->temp_buf + EVENT_LEN_OFFSET);
+  flashback_stmt_maps.emplace_back(ev->temp_buf, len);
+}
+
+static void flashback_end_statement() {
+  flashback_stmt_maps.clear();
+  flashback_maps_printed = true;
+  flashback_in_statement = false;
+}
+
+/**
+  Print the table maps of the current statement again, which opens the
+  BINLOG statement of the next group.
+*/
+static bool flashback_print_table_maps(PRINT_EVENT_INFO *print_event_info) {
+  for (const std::string &raw : flashback_stmt_maps) {
+    auto *buf = static_cast<uchar *>(
+        my_malloc(PSI_NOT_INSTRUMENTED, raw.size(), MYF(MY_WME)));
+    if (buf == nullptr) {
+      error("Out of memory.");
+      return true;
+    }
+    memcpy(buf, raw.data(), raw.size());
+    Log_event *ev = nullptr;
+    const Binlog_read_error read_error =
+        binlog_event_deserialize(buf, static_cast<unsigned int>(raw.size()),
+                                 &glob_description_event, false, &ev);
+    if (read_error.has_error()) {
+      my_free(buf);
+      error("--flashback could not read a table map event again: %s.",
+            read_error.get_str());
+      return true;
+    }
+    ev->register_temp_buf(pointer_cast<char *>(buf), true);
+    ev->print(result_file, print_event_info);
+    delete ev;
+  }
+  return false;
+}
+
+/**
+  Reverse the held row events of a group and print them last-first. The
+  event printed last must close the BINLOG statement, so STMT_END_F moves
+  to the first event.
+*/
+static bool flashback_print_held_rows(PRINT_EVENT_INFO *print_event_info) {
+  if (!flashback_maps_printed) {
+    if (flashback_print_table_maps(print_event_info)) {
+      flashback_discard_held_rows();
+      print_event_info->flashback_failed = true;
+      return true;
+    }
+    flashback_maps_printed = true;
+  }
+
+  for (size_t i = 0; i < flashback_held_rows.size(); i++)
+    flashback_set_stmt_end(flashback_held_rows[i], i == 0);
+
+  for (auto it = flashback_held_rows.rbegin(); it != flashback_held_rows.rend();
+       ++it) {
+    if ((*it)->change_to_flashback_event(print_event_info)) {
+      print_event_info->flashback_failed = true;
+      break;
+    }
+    (*it)->print(result_file, print_event_info);
+  }
+
+  flashback_discard_held_rows();
+  return print_event_info->flashback_failed;
+}
+
+/**
+  Print the held row events as a group once they reach
+  flashback_group_size, before the statement ends.
+*/
+static bool flashback_flush_group_if_full(PRINT_EVENT_INFO *print_event_info) {
+  size_t group_size = flashback_group_size;
+  DBUG_EXECUTE_IF("flashback_tiny_group", group_size = 1;);
+  if (flashback_held_bytes < group_size) return false;
+
+  if (flashback_print_held_rows(print_event_info)) return true;
+  if (copy_event_cache_to_file_and_reinit(&print_event_info->head_cache,
+                                          result_file, stop_never) ||
+      copy_event_cache_to_file_and_reinit(&print_event_info->body_cache,
+                                          result_file, stop_never) ||
+      copy_event_cache_to_file_and_reinit(&print_event_info->footer_cache,
+                                          result_file, stop_never)) {
+    print_event_info->flashback_failed = true;
+    return true;
+  }
+  flashback_maps_printed = false;
+  return false;
+}
+
+static bool flashback_copy_range(my_off_t start, my_off_t end, FILE *to) {
+  char buf[IO_SIZE * 16];
+  if (my_fseek(flashback_file, start, MY_SEEK_SET) == MY_FILEPOS_ERROR)
+    return true;
+  while (start < end) {
+    const size_t n =
+        static_cast<size_t>(std::min<my_off_t>(end - start, sizeof(buf)));
+    if (fread(buf, 1, n, flashback_file) != n || fwrite(buf, 1, n, to) != n)
+      return true;
+    start += n;
+  }
+  return false;
+}
+
+/**
+  Copy the collected output to the real output, newest event first.
+
+  The whole range is wrapped in BEGIN ... COMMIT as well. When the range
+  starts or stops in the middle of a transaction, the reversed output
+  lacks one of its boundaries, and these supply it. Otherwise they only
+  make an empty transaction.
+*/
+static bool flashback_write_reversed(FILE *to, const char *delimiter) {
+  /*
+    Some of the output went to the temporary file with fprintf(), whose
+    errors nobody checked. A failed write would leave a hole in the undo.
+  */
+  if (ferror(flashback_file) || fflush(flashback_file)) return true;
+
+  bool first = true;
+  for (auto seg = flashback_segments.rbegin(); seg != flashback_segments.rend();
+       ++seg) {
+    if (flashback_copy_range(seg->fd_start, seg->fd_end, to)) return true;
+    if (first) {
+      fprintf(to, "BEGIN /* added by mysqlbinlog */%s\n", delimiter);
+      first = false;
+    }
+    for (auto chunk = seg->chunks.rbegin(); chunk != seg->chunks.rend();
+         ++chunk)
+      if (flashback_copy_range(chunk->first, chunk->second, to)) return true;
+  }
+  if (!first) fprintf(to, "COMMIT /* added by mysqlbinlog */%s\n", delimiter);
+  return ferror(to) != 0;
+}
+
+/**
   Checks whether the given event should be filtered out,
   according to the include-gtids, exclude-gtids and
   skip-gtids options.
@@ -1501,10 +1918,31 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
         break;
       case mysql::binlog::event::QUERY_EVENT: {
         Query_log_event *qle = (Query_log_event *)ev;
+        if (opt_flashback) {
+          const char *const refusal = flashback_refusal(qle);
+          if (refusal != nullptr) {
+            error("%s", refusal);
+            /*
+              Inside a Transaction_payload_event the return value of this
+              function is ignored, so the flag is what stops mysqlbinlog.
+            */
+            print_event_info->flashback_failed = true;
+            goto err;
+          }
+        }
+        const bool flashback_skips =
+            opt_flashback && !flashback_reverses_query(qle);
         const bool parent_query_skips =
-            !qle->is_trans_keyword() && shall_skip_database(qle->db);
+            (!qle->is_trans_keyword() && shall_skip_database(qle->db)) ||
+            flashback_skips;
         const bool ends_group = ((Query_log_event *)ev)->ends_group();
         const bool starts_group = ((Query_log_event *)ev)->starts_group();
+        /*
+          Intvar, Rand and User_var events come only before a statement that
+          the statement-based format logs, so it changes rows whatever its
+          first word is.
+        */
+        const bool logged_with_context = !buff_ev->empty();
 
         for (size_t i = 0; i < buff_ev->size(); i++) {
           buff_event_info pop_event_array = buff_ev->at(i);
@@ -1518,6 +1956,54 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
 
         print_event_info->hexdump_from = (opt_hexdump ? pos : 0);
         buff_ev->clear();
+
+        /*
+          A SAVEPOINT changes nothing, so it is not reported.
+
+          A statement that changes data is judged whatever --database says:
+          the event carries only the session's default database, while the
+          statement can name a table of another one (USE other; ALTER TABLE
+          shop.t ...). Other statements of a database that --database leaves
+          out are not reported.
+        */
+        const bool flashback_checks =
+            flashback_skips && !qle->is_trans_keyword();
+        Flashback_change flashback_change = flashback_checks
+                                                ? flashback_change_of(qle)
+                                                : Flashback_change::NONE;
+        if (flashback_checks && logged_with_context &&
+            flashback_change == Flashback_change::NONE)
+          flashback_change = Flashback_change::ROWS;
+        const bool flashback_changes =
+            flashback_change != Flashback_change::NONE;
+        if (flashback_checks &&
+            (flashback_changes || !shall_skip_database(qle->db))) {
+          if (!opt_flashback_skip_ddl && flashback_changes) {
+            if (flashback_change == Flashback_change::ROWS)
+              error(
+                  "--flashback cannot undo \"%s\", which is logged as a "
+                  "statement, not as row events. Only changes logged with "
+                  "binlog_format=ROW can be undone. Use --flashback-skip-ddl "
+                  "to skip such statements with a warning instead.",
+                  flashback_query_summary(qle).c_str());
+            else
+              error(
+                  "--flashback cannot undo \"%s\", which changes rows or "
+                  "table columns without row events. Use "
+                  "--flashback-skip-ddl to skip such statements with a "
+                  "warning instead.",
+                  flashback_query_summary(qle).c_str());
+            /* Stops mysqlbinlog inside a Transaction_payload_event too */
+            print_event_info->flashback_failed = true;
+            goto err;
+          }
+          ++flashback_skipped_statements;
+          my_b_printf(head, "# --flashback: not reversed: %s\n",
+                      flashback_query_summary(qle).c_str());
+          if (copy_event_cache_to_file_and_reinit(head, result_file,
+                                                  stop_never))
+            goto err;
+        }
 
         if (parent_query_skips) {
           /*
@@ -1636,7 +2122,23 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
       case mysql::binlog::event::EXECUTE_LOAD_QUERY_EVENT: {
         Execute_load_query_log_event *exlq = (Execute_load_query_log_event *)ev;
         char *fname = load_processor.grab_fname(exlq->file_id);
-        if (shall_skip_database(exlq->db))
+        /*
+          With --flashback, LOAD DATA is judged before --database: the event
+          carries only the session's default database, not the table's.
+        */
+        if (opt_flashback && !opt_flashback_skip_ddl) {
+          error(
+              "--flashback cannot undo LOAD DATA logged in statement format. "
+              "Only changes logged with binlog_format=ROW can be undone. "
+              "Use --flashback-skip-ddl to skip such statements with a "
+              "warning instead.");
+          print_event_info->flashback_failed = true;
+          if (fname) my_free(fname);
+          goto err;
+        } else if (opt_flashback) {
+          ++flashback_skipped_statements;
+          my_b_printf(head, "# --flashback: not reversed: LOAD DATA\n");
+        } else if (shall_skip_database(exlq->db))
           print_event_info->skipped_event_in_transaction = true;
         else {
           if (fname) {
@@ -1658,7 +2160,8 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
       }
       case mysql::binlog::event::TABLE_MAP_EVENT: {
         Table_map_log_event *map = ((Table_map_log_event *)ev);
-        if (shall_skip_database(map->get_db_name())) {
+        if (shall_skip_database(map->get_db_name()) ||
+            shall_skip_table(map->get_table_name())) {
           print_event_info->skipped_event_in_transaction = true;
           print_event_info->m_table_map_ignored.set_table(map->get_table_id(),
                                                           map);
@@ -1716,7 +2219,15 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
 
             // append END-MARKER(') with delimiter
             IO_CACHE *const body_cache = &print_event_info->body_cache;
-            if (my_b_tell(body_cache))
+            /*
+              With --flashback the held events close the BINLOG statement
+              themselves. When there are none after a group, the body is
+              empty, since the table maps are printed again only with the
+              next rows.
+            */
+            if (opt_flashback && !flashback_held_rows.empty()) {
+              if (flashback_print_held_rows(print_event_info)) goto err;
+            } else if (my_b_tell(body_cache))
               my_b_printf(body_cache, "'%s\n", print_event_info->delimiter);
 
             // flush cache
@@ -1730,6 +2241,7 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
                      &print_event_info->footer_cache, result_file,
                      stop_never /* flush result_file */)))
               goto err;
+            if (opt_flashback) flashback_end_statement();
           }
         }
 
@@ -1766,7 +2278,29 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
           goto err;
         }
 
-        ev->print(result_file, print_event_info);
+        if (opt_flashback && ev_type != mysql::binlog::event::TABLE_MAP_EVENT &&
+            ev_type != mysql::binlog::event::ROWS_QUERY_LOG_EVENT) {
+          /*
+            The row events of a statement are held back and printed
+            last-first when the statement ends, or as a group of their own
+            once they get large.
+          */
+          if (flashback_hold_rows_event((Rows_log_event *)ev, ev_type)) {
+            /* Stops mysqlbinlog inside a Transaction_payload_event too */
+            print_event_info->flashback_failed = true;
+            goto err;
+          }
+          ev = nullptr;
+          if (stmt_end) {
+            if (flashback_print_held_rows(print_event_info)) goto err;
+            flashback_end_statement();
+          } else if (flashback_flush_group_if_full(print_event_info))
+            goto err;
+        } else {
+          if (opt_flashback && ev_type == mysql::binlog::event::TABLE_MAP_EVENT)
+            flashback_keep_table_map(ev);
+          ev->print(result_file, print_event_info);
+        }
         print_event_info->have_unflushed_events = true;
         /* Flush head,body and footer cache to result_file */
         if (stmt_end) {
@@ -1808,19 +2342,35 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
         if (head->error == -1) goto err;
         break;
       }
+      case mysql::binlog::event::XA_PREPARE_LOG_EVENT:
+        /*
+          XA START is refused as a Query_log_event, but the range may start
+          after it.
+        */
+        if (opt_flashback) {
+          error("--flashback does not support XA transactions.");
+          print_event_info->flashback_failed = true;
+          goto err;
+        }
+        ev->print(result_file, print_event_info);
+        if (head->error == -1) goto err;
+        break;
       case mysql::binlog::event::PREVIOUS_GTIDS_LOG_EVENT:
-        if (one_database && !opt_skip_gtids)
+        if ((one_database || one_table) && !opt_skip_gtids)
           warning(
-              "The option --database has been used. It may filter "
+              "The option %s has been used. It may filter "
               "parts of transactions, but will include the GTIDs in "
               "any case. If you want to exclude or include transactions, "
               "you should use the options --exclude-gtids or "
-              "--include-gtids, respectively, instead.");
+              "--include-gtids, respectively, instead.",
+              one_database ? "--database" : "--table");
         [[fallthrough]];
       default:
         ev->print(result_file, print_event_info);
         if (head->error == -1) goto err;
     }
+    /* Also catches row events inside a Transaction_payload_event */
+    if (print_event_info->flashback_failed) goto err;
     /* Flush head cache to result_file for every event */
     if (copy_event_cache_to_file_and_reinit(&print_event_info->head_cache,
                                             result_file,
@@ -1838,6 +2388,7 @@ end:
     Destroy the log_event object.
   */
   delete ev;
+  if (opt_flashback) flashback_cut_chunk(ev_type);
   return retval;
 }
 
@@ -1910,6 +2461,34 @@ static struct my_option my_long_options[] = {
      "already have. NOTE: you will need a SUPER privilege to use this option.",
      &disable_log_bin, &disable_log_bin, nullptr, GET_BOOL, NO_ARG, 0, 0, 0,
      nullptr, 0, nullptr},
+    {"flashback", 'B',
+     "Print row events reversed, so that applying the output undoes the "
+     "changes in the given range: inserts become deletes and vice versa, "
+     "updates swap their old and new values, and events come out newest "
+     "first. Requires binlog_format=ROW, in every session, and "
+     "binlog_row_image=FULL. Statements that are not row "
+     "events stop it if they change rows or table columns (statement-based "
+     "DML, including calls of stored functions, LOAD DATA, ALTER, DROP, "
+     "TRUNCATE or RENAME TABLE, DROP DATABASE), "
+     "in any database, as --database does not exempt them, "
+     "unless --flashback-skip-ddl is given; other statements are skipped "
+     "with a warning. Their effect is not undone. XA transactions, ROLLBACK "
+     "TO SAVEPOINT and transactions that end in ROLLBACK are refused. "
+     "Changes made by foreign key cascades are not in the binary log and "
+     "are not undone. With --base64-output=DECODE-ROWS the output is a "
+     "preview only (use -v to see the rows) and changes nothing when "
+     "applied. Implies --skip-gtids. The whole output is held in a "
+     "temporary file in TMPDIR (default /tmp) until the last event is read.",
+     &opt_flashback, &opt_flashback, nullptr, GET_BOOL, NO_ARG, 0, 0, 0,
+     nullptr, 0, nullptr},
+    {"flashback-skip-ddl", 0,
+     "With --flashback, skip the statements that change rows or table "
+     "columns without row events, such as ALTER TABLE, with a warning "
+     "instead of stopping. It applies to all of them in the range; each is "
+     "listed in the output. Their effect is not undone, and the undo can "
+     "fail, or fill or drop columns silently, on a table they changed.",
+     &opt_flashback_skip_ddl, &opt_flashback_skip_ddl, nullptr, GET_BOOL,
+     NO_ARG, 0, 0, 0, nullptr, 0, nullptr},
     {"force-if-open", 'F',
      "If the IN_USE flag is set in the first event, run "
      "anyways, and do not fail in case the file ends with a truncated event. "
@@ -2064,6 +2643,13 @@ static struct my_option my_long_options[] = {
      &stop_position, &stop_position, nullptr, GET_ULL, REQUIRED_ARG,
      (longlong)(~(my_off_t)0), BIN_LOG_HEADER_SIZE, (ulonglong)(~(my_off_t)0),
      nullptr, 0, nullptr},
+    {"table", 'T',
+     "List entries for just this table (affects only row events). The name "
+     "is matched in every database unless --database is also given. It is "
+     "compared case-sensitively with the name in the binary log, which is "
+     "in lowercase when lower_case_table_names is 1.",
+     &opt_table_name, &opt_table_name, nullptr, GET_STR_ALLOC, REQUIRED_ARG, 0,
+     0, 0, nullptr, 0, nullptr},
     {"to-last-log", 't',
      "Requires -R. Will not stop at the end of the "
      "requested binlog but rather continue printing until the end of the last "
@@ -2203,6 +2789,7 @@ void warning(const char *format, ...) {
 static void cleanup() {
   my_free(pass);
   my_free(database);
+  my_free(opt_table_name);
   my_free(rewrite);
   my_free(host);
   my_free(user);
@@ -2262,6 +2849,9 @@ extern "C" bool get_one_option(int optid, const struct my_option *opt,
 
     case 'd':
       one_database = true;
+      break;
+    case 'T':
+      one_table = true;
       break;
     case OPT_REWRITE_DB: {
       char *from_db = argument, *p, *to_db;
@@ -2506,6 +3096,33 @@ static Exit_status dump_multiple_logs(int argc, char **argv) {
   print_event_info.print_table_metadata = opt_print_table_metadata;
   print_event_info.require_row_format = opt_require_row_format;
   print_event_info.immediate_server_version = UNDEFINED_SERVER_VERSION;
+  print_event_info.flashback = opt_flashback;
+
+  /*
+    With --flashback the events are printed to a temporary file first and
+    copied to the real output last-first once every log has been read.
+  */
+  FILE *const real_result_file = result_file;
+  if (opt_flashback) {
+    /*
+      Unlike tmpfile(), which always uses /tmp with glibc, this honours
+      TMPDIR. The file has no name left once it is open.
+    */
+    char tmp_name[FN_REFLEN];
+    const File fd =
+        create_temp_file(tmp_name, nullptr, "mysqlbinlog_flashback",
+                         O_RDWR | MY_FOPEN_BINARY, UNLINK_FILE, MYF(MY_WME));
+    /* Binary, so that the offsets of the chunks are byte offsets */
+    if (fd < 0 || !(flashback_file = my_fdopen(
+                        fd, tmp_name, O_RDWR | MY_FOPEN_BINARY, MYF(MY_WME)))) {
+      if (fd >= 0) my_close(fd, MYF(0));
+      error(
+          "Could not create a temporary file for --flashback. It is created "
+          "in TMPDIR, or in /tmp if TMPDIR is not set.");
+      return ERROR_STOP;
+    }
+    result_file = flashback_file;
+  }
 
   // Dump all logs.
   const my_off_t save_stop_position = stop_position;
@@ -2539,6 +3156,45 @@ static Exit_status dump_multiple_logs(int argc, char **argv) {
         "using a --stop-position or --stop-datetime that refers "
         "to an event in the middle of a statement. The event(s) "
         "from the partial statement have not been written to output.");
+
+  if (opt_flashback) {
+    result_file = real_result_file;
+    /*
+      A statement cut off by the end of the range is left out, as it is
+      without --flashback. Its groups already printed are dropped too.
+    */
+    if (flashback_in_statement && !flashback_segments.empty()) {
+      auto &chunks = flashback_segments.back().chunks;
+      chunks.resize(std::min(chunks.size(), flashback_stmt_first_chunk));
+    }
+    flashback_discard_held_rows();
+    flashback_end_statement();
+
+    /* Nothing is written on error, so that no partial undo is left behind */
+    if (rc != ERROR_STOP &&
+        flashback_write_reversed(result_file, print_event_info.delimiter)) {
+      error("Could not write the --flashback output.");
+      rc = ERROR_STOP;
+    }
+    my_fclose(flashback_file, MYF(0));
+    flashback_file = nullptr;
+
+    if (flashback_skipped_statements > 0)
+      warning(
+          "--flashback skipped %lu statement(s) that are not row events. "
+          "Their effect is not undone; look for '# --flashback: not "
+          "reversed' in the output.",
+          flashback_skipped_statements);
+
+    /*
+      The state below tracks the events in reading order, which says
+      nothing about the reversed output. That output closes its own
+      transactions.
+    */
+    print_event_info.skipped_event_in_transaction = false;
+    in_transaction = false;
+    seen_gtid = false;
+  }
 
   /* Set delimiter back to semicolon */
   if (!raw_mode) {
@@ -3258,9 +3914,41 @@ static int args_post_process(void) {
         "is used.");
     return ERROR_STOP;
   }
+  if (opt_flashback) {
+    if (raw_mode) {
+      error("You cannot use --flashback and --raw together.");
+      return ERROR_STOP;
+    }
+    if (stop_never) {
+      error(
+          "You cannot use --flashback and --stop-never together. The "
+          "reversed output is written only after the last event is read.");
+      return ERROR_STOP;
+    }
+    if (short_form) {
+      error(
+          "You cannot use --flashback and --short-form together, since "
+          "--short-form does not print row events.");
+      return ERROR_STOP;
+    }
+    if (opt_base64_output_mode == BASE64_OUTPUT_NEVER) {
+      error(
+          "You cannot use --flashback and --base64-output=NEVER together, "
+          "since row events are printed as BINLOG statements.");
+      return ERROR_STOP;
+    }
+    /*
+      The original GTIDs are already in gtid_executed of the source, which
+      would skip the reversed transactions silently. They must get new ones.
+    */
+    opt_skip_gtids = true;
+  } else if (opt_flashback_skip_ddl) {
+    warning("The --flashback-skip-ddl option is ignored without --flashback.");
+  }
   if (raw_mode) {
     if (one_database)
       warning("The --database option is ignored with --raw mode");
+    if (one_table) warning("The --table option is ignored with --raw mode");
 
     if (opt_remote_proto == BINLOG_LOCAL) {
       error(

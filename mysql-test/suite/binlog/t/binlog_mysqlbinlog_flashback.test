@@ -1,0 +1,213 @@
+#
+# mysqlbinlog --flashback: applying the output undoes the changes in the
+# given range. Each case snapshots the tables, changes them, reverses the
+# binlog and compares the tables with the snapshot.
+#
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $undo = $MYSQLTEST_VARDIR/tmp/binlog_mysqlbinlog_flashback.sql
+--let $stderr = $MYSQLTEST_VARDIR/tmp/binlog_mysqlbinlog_flashback.err
+
+RESET BINARY LOGS AND GTIDS;
+# The row generators below recurse 3000 times
+SET SESSION cte_max_recursion_depth = 10000;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, c VARCHAR(20), j JSON, g POINT,
+                 d DATETIME(6), b BLOB, e ENUM('x', 'y'), n DECIMAL(10, 3));
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT);
+CREATE TABLE t3 (id INT PRIMARY KEY, u INT NOT NULL, UNIQUE KEY (u));
+
+INSERT INTO t1 VALUES
+  (1, 'a', '{"k": 1}', POINT(1, 1), '2026-01-01 00:00:00.123456', 'x', 'x', 1.5),
+  (2, 'b', '[1, 2]', POINT(2, 2), '2026-01-02 00:00:00', NULL, 'y', -2.25),
+  (3, 'c', NULL, NULL, NULL, REPEAT('z', 300), NULL, NULL);
+INSERT INTO t2 VALUES (1, 10), (2, 20);
+INSERT INTO t3 WITH RECURSIVE s (n) AS
+  (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3000)
+  SELECT n, n FROM s;
+
+CREATE TABLE t1_s0 AS SELECT * FROM t1;
+CREATE TABLE t2_s0 AS SELECT * FROM t2;
+CREATE TABLE t3_s0 AS SELECT * FROM t3;
+
+--echo #
+--echo # 1. INSERT, UPDATE and DELETE, JSON and GEOMETRY included
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+
+UPDATE t1 SET c = CONCAT(c, '!'), j = JSON_SET(COALESCE(j, '{}'), '$.n', 9),
+              g = POINT(9, 9), n = n * 2;
+DELETE FROM t1 WHERE id = 2;
+INSERT INTO t1 VALUES (4, 'd', '{"new": true}', POINT(4, 4), NOW(6), 'new',
+                       'y', 4);
+BEGIN;
+UPDATE t2 SET v = v + 1;
+INSERT INTO t2 VALUES (3, 30);
+DELETE FROM t2 WHERE id = 1;
+COMMIT;
+# One statement written as several row events
+INSERT INTO t2 WITH RECURSIVE s (n) AS
+  (SELECT 100 UNION ALL SELECT n + 1 FROM s WHERE n < 3000)
+  SELECT n, n FROM s;
+# Several row events whose undo hits the unique key unless the events are
+# applied in reverse order as well
+UPDATE t3 SET u = u + 1 ORDER BY u DESC;
+
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo
+--exec $MYSQL test < $undo
+
+--let $diff_tables = test.t1, test.t1_s0
+--source include/diff_tables.inc
+--let $diff_tables = test.t2, test.t2_s0
+--source include/diff_tables.inc
+--let $diff_tables = test.t3, test.t3_s0
+--source include/diff_tables.inc
+
+--echo #
+--echo # 2. Reversing the undo brings the change back
+--echo #
+CREATE TABLE t1_s1 AS SELECT * FROM t1;
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+UPDATE t1 SET c = 'again', j = '{"again": 1}';
+FLUSH BINARY LOGS;
+--let $binlog_undo = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo
+--exec $MYSQL test < $undo
+--let $diff_tables = test.t1, test.t1_s1
+--source include/diff_tables.inc
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog_undo > $undo
+--exec $MYSQL test < $undo
+SELECT id, c, j FROM t1 ORDER BY id;
+
+--echo #
+--echo # 3. --table reverses only the named table
+--echo #
+DELETE FROM t2;
+INSERT INTO t2 VALUES (1, 1);
+DROP TABLE t2_s0;
+CREATE TABLE t2_s0 AS SELECT * FROM t2;
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+BEGIN;
+UPDATE t1 SET c = 'kept' WHERE id = 1;
+UPDATE t2 SET v = 2 WHERE id = 1;
+COMMIT;
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG --flashback --database=test --table=t2 $MYSQLD_DATADIR/$binlog > $undo
+--exec $MYSQL test < $undo
+--let $diff_tables = test.t2, test.t2_s0
+--source include/diff_tables.inc
+SELECT c FROM t1 WHERE id = 1;
+
+--echo #
+--echo # 4. Statements that are not row events are skipped with a warning
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+CREATE TABLE t4 (a INT);
+INSERT INTO t2 VALUES (2, 2);
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--exec $MYSQL test < $undo
+--let SEARCH_FILE = $stderr
+--let SEARCH_PATTERN = --flashback skipped 1 statement
+--source include/search_pattern.inc
+SELECT * FROM t2 ORDER BY id;
+SHOW TABLES LIKE 't4';
+DROP TABLE t4;
+
+--echo #
+--echo # 5. A statement that changes table columns stops it, unless
+--echo #    --flashback-skip-ddl is given
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+INSERT INTO t2 VALUES (3, 3);
+ALTER TABLE t2 ADD COLUMN w INT;
+FLUSH BINARY LOGS;
+--error 1
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = cannot undo "ALTER TABLE t2
+--source include/search_pattern.inc
+--exec $MYSQL_BINLOG --flashback --flashback-skip-ddl $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = --flashback skipped 1 statement
+--source include/search_pattern.inc
+--exec $MYSQL test < $undo
+# The row is gone; the column stays, as the warning says
+SELECT * FROM t2 ORDER BY id;
+ALTER TABLE t2 DROP COLUMN w;
+
+# --database does not exempt it when it runs from another default database
+CREATE DATABASE fb_other;
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+INSERT INTO t2 VALUES (4, 4);
+USE fb_other;
+ALTER TABLE test.t2 ADD COLUMN w INT;
+USE test;
+FLUSH BINARY LOGS;
+--error 1
+--exec $MYSQL_BINLOG --flashback --database=test $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = cannot undo "ALTER TABLE test.t2
+--source include/search_pattern.inc
+--exec $MYSQL_BINLOG --flashback --flashback-skip-ddl --database=test $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = --flashback skipped 1 statement
+--source include/search_pattern.inc
+--exec $MYSQL test < $undo
+SELECT * FROM t2 ORDER BY id;
+ALTER TABLE t2 DROP COLUMN w;
+DROP DATABASE fb_other;
+
+# A stored function that changes data, called in statement format, is
+# logged as SELECT f(...) with no row events
+--delimiter |
+CREATE FUNCTION f_ins(p INT) RETURNS INT DETERMINISTIC MODIFIES SQL DATA
+BEGIN
+  INSERT INTO t2 VALUES (p, p);
+  RETURN 1;
+END|
+--delimiter ;
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+--disable_warnings
+SET SESSION binlog_format = STATEMENT;
+SELECT f_ins(5);
+SET SESSION binlog_format = ROW;
+--enable_warnings
+FLUSH BINARY LOGS;
+--error 1
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = which is logged as a statement, not as row events
+--source include/search_pattern.inc
+DELETE FROM t2 WHERE id = 5;
+DROP FUNCTION f_ins;
+
+--echo #
+--echo # 6. What cannot be reversed is refused
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+SET SESSION binlog_row_image = MINIMAL;
+UPDATE t2 SET v = 3 WHERE id = 1;
+SET SESSION binlog_row_image = FULL;
+FLUSH BINARY LOGS;
+--error 1
+--exec $MYSQL_BINLOG --flashback $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--let SEARCH_PATTERN = needs full row images
+--source include/search_pattern.inc
+
+--error 1
+--exec $MYSQL_BINLOG --flashback --short-form $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--error 1
+--exec $MYSQL_BINLOG --flashback --base64-output=never $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+
+# Cleanup
+DROP TABLE t1, t2, t3, t1_s0, t2_s0, t3_s0, t1_s1;
+--remove_file $undo
+--remove_file $stderr

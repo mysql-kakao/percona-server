@@ -1,0 +1,69 @@
+#
+# mysqlbinlog --flashback splits a large statement into groups, each one
+# printed as a BINLOG statement of its own. flashback_tiny_group makes every
+# row event a group of its own.
+#
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source include/have_mysqlbinlog_debug.inc
+
+--let $MYSQLD_DATADIR = `SELECT @@datadir`
+--let $undo = $MYSQLTEST_VARDIR/tmp/binlog_mysqlbinlog_flashback_debug.sql
+--let $stderr = $MYSQLTEST_VARDIR/tmp/binlog_mysqlbinlog_flashback_debug.err
+
+RESET BINARY LOGS AND GTIDS;
+# The row generator below recurses 3000 times
+SET SESSION cte_max_recursion_depth = 10000;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, u INT NOT NULL, c VARCHAR(100),
+                 UNIQUE KEY (u));
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT);
+INSERT INTO t1 WITH RECURSIVE s (n) AS
+  (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 3000)
+  SELECT n, n, REPEAT('x', 100) FROM s;
+INSERT INTO t2 VALUES (1, 1);
+CREATE TABLE t1_s0 AS SELECT * FROM t1;
+CREATE TABLE t2_s0 AS SELECT * FROM t2;
+
+--echo #
+--echo # 1. Statements split into groups, one of them over two tables
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+# Hits the unique key unless the groups are undone last-first as well
+UPDATE t1 SET u = u + 1 ORDER BY u DESC;
+DELETE FROM t1 WHERE id > 1000;
+UPDATE t1, t2 SET t1.c = 'both', t2.v = 2 WHERE t1.id <= 1000 AND t2.id = 1;
+FLUSH BINARY LOGS;
+--exec $MYSQL_BINLOG -#d,flashback_tiny_group --flashback $MYSQLD_DATADIR/$binlog > $undo
+--exec $MYSQL test < $undo
+--let $diff_tables = test.t1, test.t1_s0
+--source include/diff_tables.inc
+--let $diff_tables = test.t2, test.t2_s0
+--source include/diff_tables.inc
+
+--echo #
+--echo # 2. A statement cut off by --stop-position is left out, with the groups
+--echo #    printed for it
+--echo #
+FLUSH BINARY LOGS;
+--let $binlog = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+INSERT INTO t2 VALUES (2, 2);
+DELETE FROM t1;
+FLUSH BINARY LOGS;
+# Events: Format_description, Previous_gtids, then the INSERT (5 events),
+# then GTID, BEGIN, Table_map and the row events of the DELETE. Stop at the
+# second row event of the DELETE.
+--let $type = query_get_value(SHOW BINLOG EVENTS IN '$binlog', Event_type, 12)
+--echo Stop before: $type
+--let $stop = query_get_value(SHOW BINLOG EVENTS IN '$binlog', Pos, 12)
+--exec $MYSQL_BINLOG -#d,flashback_tiny_group --flashback --stop-position=$stop $MYSQLD_DATADIR/$binlog > $undo 2> $stderr
+--exec $MYSQL test < $undo
+# The INSERT is undone, the DELETE is not
+SELECT * FROM t2 ORDER BY id;
+SELECT COUNT(*) FROM t1;
+
+# Cleanup
+DROP TABLE t1, t2, t1_s0, t2_s0;
+--remove_file $undo
+--remove_file $stderr
